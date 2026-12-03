@@ -1,6 +1,6 @@
 {
-  "name": "pi-nix",
-  "version": "0.1.0",
+  "name": "@sergioia_dev/pi-nix",
+  "version": "0.1.1",
   "description": "Pi extension adding a /nix command for nix develop, nix-shell, and one-off nix commands",
   "type": "module",
   "license": "MIT",
@@ -15,11 +15,16 @@
   "pi": {
     "extensions": [
       "./extensions"
+    ],
+    "skills": [
+      "./skills"
     ]
   },
   "files": [
     "extensions/",
     "lib/",
+    "vendor/",
+    "skills/",
     "README.md",
     "LICENSE"
   ],
@@ -30,15 +35,19 @@
     "pack:check": "npm pack --dry-run"
   },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*"
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "^1.6.1",
+    "@earendil-works/pi-tui": "^1.6.1",
     "@types/node": "^24.0.0",
+    "typebox": "^1.4.7",
     "typescript": "^5.9.0"
   },
   "engines": {
-    "node": ">=22.18.0"
+    "node": ">=22.19.0"
   },
   "publishConfig": {
     "access": "public"
