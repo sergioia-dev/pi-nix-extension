@@ -1,4 +1,4 @@
-import { execFile, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,6 +18,9 @@ import {
   splitCommand,
   tokenizeArgs,
 } from "../lib/nix.ts";
+import { stripAnsi, takeProgressLines } from "../lib/progress.ts";
+import { createBuildBridge } from "./build.ts";
+import { ShellProgress } from "./shell-progress.ts";
 
 type ShellKind = "develop" | "shell";
 
@@ -34,7 +37,7 @@ interface RunResult {
 
 let active: ActiveShell | undefined;
 
-const CAPTURE_TIMEOUT_MS = 5 * 60 * 1000;
+const CAPTURE_TIMEOUT_MS = 15 * 60 * 1000;
 const RUN_TIMEOUT_MS = 30 * 60 * 1000;
 const MAX_BUFFER = 10 * 1024 * 1024;
 const RESERVED_FLAGS: Record<ShellKind, string[]> = {
@@ -84,33 +87,77 @@ function showUsage(ctx: ExtensionCommandContext): void {
   );
 }
 
-function execFileCapture(
+function spawnCapture(
   file: string,
   args: string[],
   cwd: string,
+  onLine?: (line: string) => void,
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
-    execFile(
-      file,
-      args,
-      { cwd, timeout: CAPTURE_TIMEOUT_MS, maxBuffer: MAX_BUFFER, encoding: "utf8" },
-      (error, stdout, stderr) => {
-        if (error) {
-          const failure = error as Error & { stderr?: string };
-          failure.stderr = stderr;
-          reject(failure);
+    const child = spawn(file, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let pending = "";
+    let timedOut = false;
+    let settled = false;
+
+    const append = (current: string, chunk: string) => (current + chunk).slice(-MAX_BUFFER);
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+      setTimeout(() => child.kill("SIGKILL"), 2000).unref();
+    }, CAPTURE_TIMEOUT_MS);
+    const finish = (run: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      run();
+    };
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout = append(stdout, chunk);
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr = append(stderr, chunk);
+      const parsed = takeProgressLines(pending, stripAnsi(chunk));
+      pending = parsed.rest;
+      const line = parsed.lines[parsed.lines.length - 1];
+      if (line !== undefined) onLine?.(line);
+    });
+
+    child.on("error", (error) => {
+      finish(() => reject(Object.assign(error, { stderr })));
+    });
+    child.on("close", (code, signal) => {
+      finish(() => {
+        if (code === 0) {
+          resolve({ stdout, stderr });
           return;
         }
-        resolve({ stdout, stderr });
-      },
-    );
+        reject(
+          Object.assign(new Error(`Command failed with exit code ${code ?? "unknown"}`), {
+            code,
+            signal: timedOut ? "SIGTERM" : signal,
+            killed: timedOut,
+            stderr,
+          }),
+        );
+      });
+    });
   });
+}
+
+function usesNixShellCommand(args: string[]): boolean {
+  return args.some((arg) => arg.includes("#"));
 }
 
 async function captureEnv(
   kind: ShellKind,
   nixArgs: string[],
   cwd: string,
+  onLine?: (line: string) => void,
 ): Promise<NodeJS.ProcessEnv> {
   const dir = mkdtempSync(join(tmpdir(), "pi-nix-"));
   const envFile = join(dir, "env");
@@ -118,9 +165,21 @@ async function captureEnv(
 
   try {
     if (kind === "develop") {
-      await execFileCapture("nix", ["develop", ...nixArgs, "--command", "bash", "-c", script], cwd);
+      await spawnCapture(
+        "nix",
+        ["develop", ...nixArgs, "--command", "bash", "-c", script],
+        cwd,
+        onLine,
+      );
+    } else if (usesNixShellCommand(nixArgs)) {
+      await spawnCapture(
+        "nix",
+        ["shell", ...nixArgs, "--command", "bash", "-c", script],
+        cwd,
+        onLine,
+      );
     } else {
-      await execFileCapture("nix-shell", [...nixArgs, "--run", script], cwd);
+      await spawnCapture("nix-shell", [...nixArgs, "--run", script], cwd, onLine);
     }
 
     const env = parseNulEnv(readFileSync(envFile, "utf8"));
@@ -255,18 +314,31 @@ async function activate(
     return;
   }
 
-  const label = kind === "develop" ? "nix develop" : "nix-shell";
+  const label = kind === "develop" ? "nix develop" : usesNixShellCommand(args) ? "nix shell" : "nix-shell";
   const shownArgs = args.join(" ") || "(default)";
-  ctx.ui.notify(`Entering ${label} ${shownArgs} ...`, "info");
+  const progress = new ShellProgress(ctx.ui, label, shownArgs, ctx.mode === "tui");
+  if (ctx.mode !== "tui") {
+    ctx.ui.notify(`Entering ${label} ${shownArgs} ... (first run may download packages)`, "info");
+  }
+  progress.start();
 
+  let failure: unknown;
+  let failed = false;
   try {
-    const env = await captureEnv(kind, args, ctx.cwd);
+    const env = await captureEnv(kind, args, ctx.cwd, progress.detail);
     active = { kind, args, env };
-    ctx.ui.notify(`Nix ${kind} active: ${shownArgs}`, "info");
   } catch (error) {
-    ctx.ui.notify(`Failed to enter ${label}: ${describeExecError(error)}`, "error");
+    failed = true;
+    failure = error;
+  } finally {
+    progress.stop();
+  }
+
+  if (failed) {
+    ctx.ui.notify(`Failed to enter ${label}: ${describeExecError(failure)}`, "error");
     return;
   }
+  ctx.ui.notify(`Nix ${kind} active: ${shownArgs}`, "info");
 
   if (parsed.tail) {
     await runTail(parsed.tail, ctx);
@@ -291,6 +363,8 @@ async function runPassThrough(
 }
 
 export default function piNix(pi: ExtensionAPI): void {
+  const build = createBuildBridge(pi);
+
   pi.on("session_start", (_event, ctx) => {
     const settings = pi.getSettings();
     pi.registerTool(
@@ -346,6 +420,18 @@ export default function piNix(pi: ExtensionAPI): void {
 
       if (subcommand === "develop" || subcommand === "shell") {
         await activate(subcommand, rest, ctx);
+        return;
+      }
+
+      if (subcommand === "build") {
+        let args;
+        try {
+          args = tokenizeArgs(rest);
+        } catch (error) {
+          ctx.ui.notify(errorMessage(error), "error");
+          return;
+        }
+        await build.run(args, ctx);
         return;
       }
 
