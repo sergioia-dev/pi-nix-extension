@@ -65,16 +65,14 @@ export class Lines implements Component {
   invalidate(): void {}
 }
 
-/** Running: one status line, the full progress is in the widget. Finished: the result. */
+/** Running: nothing, the widget above the editor owns progress. Finished: the result. */
 export function renderBuild(
   details: BuildDetails,
   options: { expanded: boolean; now: number },
   theme: Theme,
 ): Component {
   const lines =
-    details.status === "running"
-      ? [statusLine(details, options.now, theme)]
-      : renderFinished(details, options, theme);
+    details.status === "running" ? [] : renderFinished(details, options, theme);
   return new Lines(lines);
 }
 
