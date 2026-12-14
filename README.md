@@ -151,6 +151,10 @@ pi -e .
 
 `npm run check` runs TypeScript type checking and the unit tests.
 
+## Support
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/Z0B52C58TB)
+
 ## License
 
 MIT. The build engine under `vendor/pi-nix-build/` is MIT-licensed
